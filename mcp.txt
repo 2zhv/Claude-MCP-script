@@ -4,7 +4,7 @@ local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TweenService = game:GetService("TweenService")
 local LogService = game:GetService("LogService")
-local ScriptContext = game:GetService("ScriptContext")
+local RunService = game:GetService("RunService")
 local CollectionService = game:GetService("CollectionService")
 
 local UserInputService = game:GetService("UserInputService")
@@ -37,7 +37,20 @@ local MAX_ARGS_PER_SAMPLE = 8
 local MAX_ARG_DEPTH = 5
 local MAX_REMOTE_SAMPLES = 500
 local MAX_SAMPLES_PER_REMOTE = 12
-local AUTO_CAPTURE_DELAY = 15
+local LOAD_POLL = 0.25
+local LOAD_STABLE_SAMPLES = 6
+local LOAD_MAX_NET_CHANGE = 50
+local LOAD_MAX_ASSET_QUEUE = 5
+local LOAD_SETTLE_LIMIT = 80
+local FRAME_BUDGET = 0.03
+local SCAN_TIME_LIMIT = 120
+local SOURCE_TIME_LIMIT = 60
+local SOURCE_CALL_LIMIT = 3
+local SOURCE_MAX_TIMEOUTS = 5
+local SERVICE_PRIORITY = {
+    "ReplicatedStorage", "ReplicatedFirst", "Players", "StarterPlayer",
+    "StarterGui", "StarterPack", "Workspace", "Lighting", "SoundService", "Teams"
+}
 
 local function awaitLocalPlayer(timeout)
     local elapsed = 0
@@ -56,6 +69,26 @@ if not LocalPlayer then
     return
 end
 print("[AI Bridge] LP: " .. tostring(LocalPlayer.Name))
+
+local lastYield = os.clock()
+
+local onProgress = nil
+
+local function breathe()
+    if os.clock() - lastYield < FRAME_BUDGET then return end
+    if onProgress then pcall(onProgress) end
+    task.wait()
+    lastYield = os.clock()
+end
+
+local rendering = true
+
+local function setRendering(enabled)
+    if rendering == enabled then return end
+    if pcall(function() RunService:Set3dRenderingEnabled(enabled) end) then
+        rendering = enabled
+    end
+end
 
 local function safeCall(fn, default)
     local ok, ret = pcall(fn)
@@ -115,6 +148,9 @@ local function safeNumber(n)
 end
 
 local totalSourceBytes = 0
+local statusProgress = function() end
+local setProgress = function() end
+local encodedEntries, encodeTotal = 0, 0
 
 local function serializeArg(arg, depth, seen, budget)
     seen = seen or {}
@@ -274,7 +310,8 @@ local function grabConnDetails(remote)
 end
 
 local function uploadWithRetry(url, method, headers, body, expected)
-    for attempt = 1, 2 do
+    local reason = "no response"
+    for attempt = 1, 3 do
         local ok, res = pcall(req, { Url = url, Method = method, Headers = headers, Body = body, Timeout = 15 })
         if ok and type(res) == "table" then
             local code = tonumber(res.StatusCode or res.statusCode or res.Status)
@@ -282,14 +319,18 @@ local function uploadWithRetry(url, method, headers, body, expected)
             if code and expected[code] and out:sub(1, 4) == "http" then
                 return out
             end
-            if code == 206 or code == 413 then return nil end
+            reason = "HTTP " .. tostring(code)
+            if code == 206 or code == 413 then break end
+            task.wait(code == 429 and 5 * attempt or attempt)
+        else
+            reason = safeString(res):sub(1, 60)
+            task.wait(attempt)
         end
-        task.wait(0.8 * attempt)
     end
-    return nil
+    return nil, reason
 end
 
-local function uploadSmart(text, onStatus)
+local function uploadSmart(text, onStatus, onFraction)
     if not req then return nil, "no request fn" end
     local total = #text
     if total == 0 then return nil, "empty" end
@@ -298,7 +339,7 @@ local function uploadSmart(text, onStatus)
 
     note("uploading to paste.c-net.org...")
     do
-        local url = uploadWithRetry(
+        local url, reason = uploadWithRetry(
             "https://paste.c-net.org/", "POST",
             { ["Content-Type"] = "text/plain; charset=utf-8" },
             text, { [200] = true, [201] = true }
@@ -307,7 +348,7 @@ local function uploadSmart(text, onStatus)
             return { bridge = 1, parts = 1, totalBytes = total, urls = { url },
                 reassembly = "single url — fetch and use as-is" }
         end
-        errors[#errors + 1] = "c-net"
+        errors[#errors + 1] = "c-net " .. tostring(reason)
     end
     task.wait(0.4)
 
@@ -319,7 +360,7 @@ local function uploadSmart(text, onStatus)
             .. "Content-Type: application/json\r\n\r\n"
             .. text .. "\r\n"
             .. "--" .. boundary .. "--\r\n"
-        local url = uploadWithRetry(
+        local url, reason = uploadWithRetry(
             "https://0x0.st", "POST",
             {
                 ["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
@@ -331,20 +372,20 @@ local function uploadSmart(text, onStatus)
             return { bridge = 1, parts = 1, totalBytes = total, urls = { url },
                 reassembly = "single url — fetch and use as-is" }
         end
-        errors[#errors + 1] = "0x0"
+        errors[#errors + 1] = "0x0 " .. tostring(reason)
     end
     task.wait(0.4)
 
     note("uploading to paste.rs...")
     do
-        local url = uploadWithRetry(
+        local url, reason = uploadWithRetry(
             "https://paste.rs", "POST", nil, text, { [201] = true }
         )
         if url then
             return { bridge = 1, parts = 1, totalBytes = total, urls = { url },
                 reassembly = "single url — fetch and use as-is" }
         end
-        errors[#errors + 1] = "paste.rs"
+        errors[#errors + 1] = "paste.rs " .. tostring(reason)
     end
 
     note("chunking via paste.rs...")
@@ -360,14 +401,16 @@ local function uploadSmart(text, onStatus)
                 if nextByte < 128 or nextByte >= 192 then break end
                 last = last - 1
             end
-            local url = uploadWithRetry("https://paste.rs", "POST", nil, text:sub(pos, last), { [201] = true })
+            note("Uploading part " .. (#urls + 1) .. " of about " .. (#urls + math.ceil((total - pos + 1) / chunkSize)))
+            local url, reason = uploadWithRetry("https://paste.rs", "POST", nil, text:sub(pos, last), { [201] = true })
             if url then
                 urls[#urls + 1] = url
                 pos = last + 1
+                if onFraction then onFraction((pos - 1) / total) end
             elseif chunkSize > 47500 then
                 chunkSize = math.floor(chunkSize / 2)
             else
-                errors[#errors + 1] = "chunk-fail"
+                errors[#errors + 1] = "chunks " .. tostring(reason)
                 break
             end
             task.wait(0.25)
@@ -384,6 +427,7 @@ local function uploadSmart(text, onStatus)
 end
 
 local function jsonSafe(value, depth)
+    breathe()
     depth = depth or 0
     if depth > 20 then return "[max-depth]" end
     local t = typeof(value)
@@ -393,6 +437,7 @@ local function jsonSafe(value, depth)
     if t == "Instance" then return "<Ref:" .. safeFullName(value) .. ">" end
     if t == "function" then return "<function>" end
     if t == "table" then
+        if value.c and value.p then encodedEntries = encodedEntries + 1 end
         local out = {}
         local isArray = true
         local maxIndex = 0
@@ -515,18 +560,46 @@ end
 local SCRIPT_CLASSES = { Script = true, LocalScript = true, ModuleScript = true }
 local REMOTE_CLASSES = { RemoteEvent = true, UnreliableRemoteEvent = true, RemoteFunction = true, BindableEvent = true, BindableFunction = true }
 
-local function grabSource(inst)
+local function timedRead(reader, inst)
+    local done, ok, result = false, false, nil
+    local thread = task.spawn(function()
+        ok, result = pcall(reader, inst)
+        done = true
+    end)
+    local started = os.clock()
+    while not done and os.clock() - started < SOURCE_CALL_LIMIT do
+        task.wait()
+    end
+    if not done then
+        pcall(task.cancel, thread)
+        return nil, true
+    end
+    if ok and type(result) == "string" and #result > 0 then return result, false end
+    return nil, false
+end
+
+local function isRobloxInternal(inst)
+    local path = safeFullName(inst)
+    return path:sub(1, 12) == "CorePackages" or path:sub(1, 7) == "CoreGui"
+end
+
+local function grabSource(inst, collectors)
+    if isRobloxInternal(inst) then return nil, "roblox-internal" end
     if totalSourceBytes >= MAX_TOTAL_SOURCE then return nil, "budget-exhausted" end
-    local source = nil
-    if getsource then
-        local ok, s = pcall(getsource, inst)
-        if ok and type(s) == "string" and #s > 0 then source = s end
+    if collectors.sourceSeconds >= SOURCE_TIME_LIMIT then return nil, "time-budget" end
+    if collectors.timeouts >= SOURCE_MAX_TIMEOUTS then return nil, "decompiler-unresponsive" end
+    local started = os.clock()
+    local source, timedOut = nil, false
+    if getsource then source, timedOut = timedRead(getsource, inst) end
+    if not source and not timedOut and decompile then source, timedOut = timedRead(decompile, inst) end
+    collectors.sourceSeconds = collectors.sourceSeconds + (os.clock() - started)
+    if timedOut then
+        collectors.timeouts = collectors.timeouts + 1
+        return nil, "timeout"
     end
-    if not source and decompile then
-        local ok, s = pcall(decompile, inst)
-        if ok and type(s) == "string" and #s > 0 then source = s end
-    end
+    collectors.timeouts = 0
     if not source then return nil, "unavailable" end
+    collectors.sources = collectors.sources + 1
     if #source > MAX_SOURCE_LENGTH then
         source = source:sub(1, MAX_SOURCE_LENGTH)
         totalSourceBytes = totalSourceBytes + MAX_SOURCE_LENGTH
@@ -538,7 +611,7 @@ end
 
 local function processInstance(inst, collectors)
     collectors.scanned = collectors.scanned + 1
-    if collectors.scanned % 250 == 0 then task.wait() end
+    breathe()
     local class = safeGet(inst, "ClassName") or "Instance"
     local entry = {
         n = safeString(safeGet(inst, "Name") or "?"),
@@ -552,7 +625,7 @@ local function processInstance(inst, collectors)
     local tags = safeTags(inst)
     if tags then entry.tags = tags end
     if SCRIPT_CLASSES[class] then
-        local src, note = grabSource(inst)
+        local src, note = grabSource(inst, collectors)
         if src then
             entry.source = src
             if note then entry.sourceNote = note end
@@ -585,14 +658,14 @@ local function walkService(service, serviceName, collectors)
         svcEntry.isService = true
         table.insert(out, svcEntry)
     end
-    if collectors.scanned >= MAX_SCANNED then
+    if collectors.scanned >= MAX_SCANNED or os.clock() >= collectors.deadline then
         table.insert(out, { n = "?", c = "truncated", truncated = true })
         return out
     end
     local desc = safeDescendants(service)
     if desc then
         for _, inst in ipairs(desc) do
-            if collectors.scanned >= MAX_SCANNED then
+            if collectors.scanned >= MAX_SCANNED or os.clock() >= collectors.deadline then
                 table.insert(out, { n = "?", c = "truncated", truncated = true })
                 break
             end
@@ -601,7 +674,7 @@ local function walkService(service, serviceName, collectors)
         end
     else
         local function recurse(inst)
-            if collectors.scanned >= MAX_SCANNED then return end
+            if collectors.scanned >= MAX_SCANNED or os.clock() >= collectors.deadline then return end
             local entry = processInstance(inst, collectors)
             if entry then table.insert(out, entry) end
             for _, kid in ipairs(safeChildren(inst)) do recurse(kid) end
@@ -715,11 +788,47 @@ local function runCode(code)
 end
 
 local function buildPayload(customCode)
-    local collectors = { remotes = {}, scripts = {}, scanned = 0 }
+    totalSourceBytes = 0
+    local started = os.clock()
+    local collectors = {
+        remotes = {}, scripts = {}, scanned = 0, total = 0, sources = 0, sourceSeconds = 0, timeouts = 0,
+        deadline = started + SCAN_TIME_LIMIT
+    }
+    onProgress = function()
+        if not alive then return end
+        statusProgress(string.format("Scanning %d / %d", collectors.scanned, collectors.total))
+        setProgress(0.7 * math.min(collectors.scanned / math.max(collectors.total, 1), 1))
+    end
     local services = {}
     local seenServices = {}
 
-    for _, child in ipairs(safeChildren(game)) do
+    local ordered = {}
+    local queued = {}
+    local children = safeChildren(game)
+    for _, wanted in ipairs(SERVICE_PRIORITY) do
+        for _, child in ipairs(children) do
+            if not queued[child] and safeGet(child, "ClassName") == wanted then
+                queued[child] = true
+                table.insert(ordered, child)
+            end
+        end
+    end
+    for _, child in ipairs(children) do
+        if not queued[child] then table.insert(ordered, child) end
+    end
+
+    statusProgress("Counting objects...")
+    local wantedServices = {}
+    for _, child in ipairs(ordered) do
+        if not isRobloxInternal(child) then
+            table.insert(wantedServices, child)
+            local descendants = safeDescendants(child)
+            collectors.total = collectors.total + 1 + (descendants and #descendants or 0)
+            breathe()
+        end
+    end
+
+    for _, child in ipairs(wantedServices) do
         if not seenServices[child] then
             seenServices[child] = true
             local name = safeString(safeGet(child, "Name") or "?")
@@ -740,21 +849,26 @@ local function buildPayload(customCode)
         end
     end
 
+    onProgress = nil
+    statusProgress("Collecting data...")
+    setProgress(0.7)
+
     local instancesDump = nil
-    if getinstances then
-        local okI, list = pcall(getinstances)
+    local nilReader = getnilinstances or getinstances
+    if nilReader then
+        local okI, list = pcall(nilReader)
         if okI and type(list) == "table" then
             instancesDump = {}
-            for i, inst in ipairs(list) do
-                if i > 10000 then
-                    table.insert(instancesDump, { truncated = true, total = #list })
-                    break
+            for _, inst in ipairs(list) do
+                breathe()
+                if safeGet(inst, "Parent") == nil and inst ~= game then
+                    if #instancesDump >= 10000 then break end
+                    table.insert(instancesDump, {
+                        p = safeFullName(inst),
+                        c = safeGet(inst, "ClassName") or "?",
+                        n = safeString(safeGet(inst, "Name") or "?")
+                    })
                 end
-                instancesDump[i] = {
-                    p = safeFullName(inst),
-                    c = safeGet(inst, "ClassName") or "?",
-                    n = safeString(safeGet(inst, "Name") or "?")
-                }
             end
         end
     end
@@ -764,7 +878,13 @@ local function buildPayload(customCode)
         local okG, env = pcall(getgenv)
         if okG and type(env) == "table" then
             genvDump = {}
-            for k, v in pairs(env) do
+            local entries = {}
+            pcall(function()
+                for k, v in pairs(env) do table.insert(entries, { k, v }) end
+            end)
+            for _, pair in ipairs(entries) do
+                local k, v = pair[1], pair[2]
+                breathe()
                 if type(k) == "string" and k:sub(1, 8) ~= "AIBridge" then
                     local okS, s = pcall(serializeArg, v, 0)
                     if okS then genvDump[k] = s end
@@ -780,8 +900,8 @@ local function buildPayload(customCode)
         services = services,
         remotes = collectors.remotes,
         scripts = collectors.scripts,
-        remoteSamples = remoteSamples,
-        remoteSampleCounts = remoteSeen,
+        remoteSamples = table.clone(remoteSamples),
+        remoteSampleCounts = table.clone(remoteSeen),
         scannedInstances = collectors.scanned,
         uptimeSeconds = os.time() - scriptStartTime,
         remoteHookActive = remoteHookActive,
@@ -806,7 +926,22 @@ end
 
 local function fullCapture(customCode)
     local payload = buildPayload(customCode)
-    local ok, json = pcall(function() return HttpService:JSONEncode(jsonSafe(payload)) end)
+    statusProgress("Preparing data...")
+    setProgress(0.75)
+    encodedEntries = 0
+    encodeTotal = payload.scannedInstances + (payload.instancesDump and #payload.instancesDump or 0)
+    onProgress = function()
+        setProgress(0.75 + 0.1 * math.min(encodedEntries / math.max(encodeTotal, 1), 1))
+    end
+    local ok, json = pcall(function()
+        local clean = jsonSafe(payload)
+        onProgress = nil
+        statusProgress("Encoding...")
+        setProgress(0.85)
+        task.wait()
+        return HttpService:JSONEncode(clean)
+    end)
+    onProgress = nil
     if ok and type(json) == "string" then return json end
 
     local fallback = {
@@ -890,6 +1025,7 @@ local SUBTEXT = Color3.fromRGB(130, 130, 145)
 local GOOD = Color3.fromRGB(135, 255, 170)
 local BAD = Color3.fromRGB(255, 120, 120)
 local IDLE = Color3.fromRGB(90, 90, 100)
+local TRACK = Color3.fromRGB(36, 36, 46)
 
 local function corner(inst, r)
     local c = Instance.new("UICorner")
@@ -902,6 +1038,7 @@ local function stroke(inst, color, t)
     local s = Instance.new("UIStroke")
     s.Color = color
     s.Thickness = 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
     s.Transparency = t or 0.55
     s.Parent = inst
     return s
@@ -909,9 +1046,11 @@ end
 
 local function pressFx(btn)
     btn.MouseButton1Down:Connect(function()
+        if not btn.Active then return end
         TweenService:Create(btn, TweenInfo.new(0.07), { BackgroundTransparency = 0.18 }):Play()
     end)
     btn.MouseButton1Up:Connect(function()
+        if not btn.Active then return end
         TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundTransparency = 0 }):Play()
     end)
 end
@@ -1023,68 +1162,221 @@ local function handleError(message)
     end)
 end
 
-pcall(function()
-    track(LogService.MessageOut:Connect(function(message, messageType)
-        if messageType == Enum.MessageType.MessageError then handleError(message) end
-    end))
-end)
-pcall(function()
-    track(ScriptContext.Error:Connect(function(message) handleError(message) end))
-end)
+local PANEL_W, PANEL_H = 260, 270
 
-local PANEL_W, PANEL_H = 168, 202
-local scaler = Instance.new("Frame")
-scaler.BackgroundTransparency = 1
-scaler.Size = UDim2.new(0, PANEL_W, 0, PANEL_H)
-scaler.Position = UDim2.new(0, 56, 0, 120)
-scaler.Active = true
-scaler.Visible = false
-scaler.Parent = gui
-local uiScale = Instance.new("UIScale")
-uiScale.Parent = scaler
-
-local function computeScale()
-    local ok, w = pcall(function() return gui.AbsoluteSize.X end)
-    if not ok or type(w) ~= "number" or w <= 1 then return 1 end
-    return math.clamp(w / 400, 0.8, 1.15)
+local function make(class, properties, parent)
+    local inst = Instance.new(class)
+    for key, value in pairs(properties) do inst[key] = value end
+    inst.Parent = parent
+    return inst
 end
-local function refreshScale() uiScale.Scale = computeScale() end
-task.defer(function() pcall(refreshScale) end)
-pcall(function()
-    gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() pcall(refreshScale) end)
-end)
 
-local panel = Instance.new("Frame")
-panel.Size = UDim2.new(1, 0, 1, 0)
-panel.BackgroundColor3 = PANEL
-panel.Active = false
-panel.ClipsDescendants = true
-panel.Parent = scaler
-corner(panel, 13)
-stroke(panel, ACCENT_A, 0.65)
+local function label(parent, x, y, w, h, text, size, color, font)
+    return make("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, x, 0, y),
+        Size = UDim2.new(0, w, 0, h),
+        Text = text,
+        TextSize = size,
+        TextColor3 = color,
+        Font = font,
+        TextXAlignment = Enum.TextXAlignment.Left
+    }, parent)
+end
 
-local badge = Instance.new("TextButton")
-badge.Size = UDim2.new(0, 44, 0, 44)
-badge.Position = UDim2.new(0, 56, 0, 120)
-badge.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
-badge.Text = ""
-badge.Active = true
-badge.Parent = gui
-corner(badge, 22)
-stroke(badge, ACCENT_A, 0.35)
+local scaler = make("Frame", {
+    BackgroundTransparency = 1,
+    Size = UDim2.new(0, PANEL_W, 0, PANEL_H),
+    Position = UDim2.new(0, 56, 0, 70),
+    Active = true,
+    Visible = false
+}, gui)
+local uiScale = make("UIScale", {}, scaler)
+
+local panel = make("Frame", {
+    Size = UDim2.new(1, 0, 1, 0),
+    BackgroundColor3 = PANEL,
+    BorderSizePixel = 0,
+    ClipsDescendants = true
+}, scaler)
+corner(panel, 16)
+stroke(panel, ACCENT_A, 0.55)
+
+local header = make("Frame", {
+    Size = UDim2.new(1, 0, 0, 46),
+    BackgroundTransparency = 1,
+    Active = true
+}, panel)
+local dot = make("Frame", {
+    Size = UDim2.new(0, 8, 0, 8),
+    Position = UDim2.new(0, 14, 0, 19),
+    BackgroundColor3 = IDLE,
+    BorderSizePixel = 0
+}, header)
+corner(dot, 4)
+label(header, 30, 8, 170, 16, "AI BRIDGE", 14, TEXT, Enum.Font.GothamBold)
+label(header, 30, 25, 170, 12, "game capture", 10, SUBTEXT, Enum.Font.Gotham)
+
+local minBtn = make("TextButton", {
+    Size = UDim2.new(0, 30, 0, 30),
+    Position = UDim2.new(1, -40, 0, 8),
+    BackgroundColor3 = FIELD,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Text = "–",
+    Font = Enum.Font.GothamBold,
+    TextSize = 18,
+    TextColor3 = TEXT
+}, header)
+corner(minBtn, 9)
+pressFx(minBtn)
+
+local codeBox = make("TextBox", {
+    Size = UDim2.new(1, -24, 0, 40),
+    Position = UDim2.new(0, 12, 0, 48),
+    MultiLine = true,
+    ClearTextOnFocus = false,
+    PlaceholderText = "code to run (optional)",
+    PlaceholderColor3 = SUBTEXT,
+    Text = "",
+    TextColor3 = TEXT,
+    BackgroundColor3 = FIELD,
+    BorderSizePixel = 0,
+    Font = Enum.Font.Code,
+    TextSize = 11,
+    ClipsDescendants = true,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top
+}, panel)
+corner(codeBox, 9)
+
+local outScroll = make("ScrollingFrame", {
+    Size = UDim2.new(1, -24, 0, 92),
+    Position = UDim2.new(0, 12, 0, 94),
+    BackgroundColor3 = Color3.fromRGB(11, 11, 15),
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    ScrollingDirection = Enum.ScrollingDirection.Y,
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    CanvasSize = UDim2.new(0, 0, 0, 0)
+}, panel)
+corner(outScroll, 9)
+
+local outBox = make("TextLabel", {
+    Size = UDim2.new(1, -16, 0, 0),
+    Position = UDim2.new(0, 8, 0, 6),
+    AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundTransparency = 1,
+    Text = "Waiting for the game to finish loading...",
+    TextColor3 = GOOD,
+    Font = Enum.Font.Code,
+    TextSize = 10,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top
+}, outScroll)
+
+local statusLbl = label(panel, 12, 193, 190, 14, "Loading...", 10, SUBTEXT, Enum.Font.GothamMedium)
+local percentLbl = label(panel, 208, 193, 40, 14, "0%", 10, TEXT, Enum.Font.GothamBold)
+percentLbl.TextXAlignment = Enum.TextXAlignment.Right
+
+local progressTrack = make("Frame", {
+    Size = UDim2.new(1, -24, 0, 8),
+    Position = UDim2.new(0, 12, 0, 212),
+    BackgroundColor3 = TRACK,
+    BorderSizePixel = 0,
+    ClipsDescendants = true
+}, panel)
+corner(progressTrack, 4)
+local progressFill = make("Frame", {
+    Size = UDim2.new(0, 0, 1, 0),
+    BackgroundColor3 = ACCENT_A,
+    BorderSizePixel = 0
+}, progressTrack)
+corner(progressFill, 4)
+
+local captureBtn = make("TextButton", {
+    Size = UDim2.new(1, -24, 0, 34),
+    Position = UDim2.new(0, 12, 0, 226),
+    BackgroundColor3 = TRACK,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Active = false,
+    Text = "Loading...",
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextColor3 = Color3.new(1, 1, 1),
+    TextTransparency = 0.45
+}, panel)
+corner(captureBtn, 10)
+pressFx(captureBtn)
+
+local progressValue = 0
+local function showProgress(value)
+    progressValue = math.clamp(value, 0, 1)
+    progressFill.Size = UDim2.new(progressValue, 0, 1, 0)
+    percentLbl.Text = tostring(math.floor(progressValue * 100)) .. "%"
+end
+setProgress = function(value)
+    if value > progressValue then showProgress(value) end
+end
+statusProgress = function(text) statusLbl.Text = text end
+
+local badge = make("TextButton", {
+    Size = UDim2.new(0, 48, 0, 48),
+    Position = UDim2.new(0, 56, 0, 70),
+    BackgroundColor3 = PANEL,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Text = "AI",
+    Font = Enum.Font.GothamBold,
+    TextSize = 16,
+    TextColor3 = TEXT,
+    Active = true
+}, gui)
+corner(badge, 24)
+stroke(badge, ACCENT_A, 0.15)
 pressFx(badge)
 
-local badgeDot = Instance.new("Frame")
-badgeDot.Size = UDim2.new(0, 16, 0, 16)
-badgeDot.AnchorPoint = Vector2.new(0.5, 0.5)
-badgeDot.Position = UDim2.new(0.5, 0, 0.5, 0)
-badgeDot.BackgroundColor3 = ACCENT_A
-badgeDot.Parent = badge
-corner(badgeDot, 4)
+local badgeDot = make("Frame", {
+    Size = UDim2.new(0, 10, 0, 10),
+    Position = UDim2.new(1, -12, 0, 2),
+    BackgroundColor3 = IDLE,
+    BorderSizePixel = 0
+}, badge)
+corner(badgeDot, 5)
 
-local badgeDragged = false
+local function screenSize()
+    local ok, x, y = pcall(function() return gui.AbsoluteSize.X, gui.AbsoluteSize.Y end)
+    if not ok or type(x) ~= "number" or type(y) ~= "number" or x <= 1 or y <= 1 then return nil end
+    return x, y
+end
 
-local function makeDraggable(handle, target, onStart, onMove)
+local function clampPosition(position, width, height)
+    local screenW, screenH = screenSize()
+    if not screenW then return position end
+    local x = position.X.Scale * screenW + position.X.Offset
+    local y = position.Y.Scale * screenH + position.Y.Offset
+    x = math.clamp(x, 0, math.max(screenW - width, 0))
+    y = math.clamp(y, 0, math.max(screenH - height, 0))
+    return UDim2.new(0, x, 0, y)
+end
+
+local function refreshScale()
+    local _, screenH = screenSize()
+    uiScale.Scale = screenH and math.clamp((screenH - 20) / PANEL_H, 0.7, 1.1) or 1
+    badge.Position = clampPosition(badge.Position, 48, 48)
+    scaler.Position = clampPosition(scaler.Position, PANEL_W * uiScale.Scale, PANEL_H * uiScale.Scale)
+end
+task.defer(function() pcall(refreshScale) end)
+pcall(function()
+    track(gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() pcall(refreshScale) end))
+end)
+
+local badgeDragged, panelDragged = false, false
+
+local function makeDraggable(handle, target, width, height, onStart, onMove)
     local activeInput, startPointer, startPosition
     track(handle.InputBegan:Connect(function(input)
         local kind = input.UserInputType
@@ -1101,138 +1393,39 @@ local function makeDraggable(handle, target, onStart, onMove)
         if not isMouse and input ~= activeInput then return end
         local dx = input.Position.X - startPointer.X
         local dy = input.Position.Y - startPointer.Y
-        if math.abs(dx) + math.abs(dy) > 6 then onMove() end
-        target.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + dx,
-            startPosition.Y.Scale, startPosition.Y.Offset + dy)
+        if math.abs(dx) + math.abs(dy) <= 6 then return end
+        onMove()
+        local scale = target == scaler and uiScale.Scale or 1
+        target.Position = clampPosition(UDim2.new(startPosition.X.Scale, startPosition.X.Offset + dx,
+            startPosition.Y.Scale, startPosition.Y.Offset + dy), width * scale, height * scale)
     end))
     track(UserInputService.InputEnded:Connect(function(input)
         if not activeInput then return end
-        if input == activeInput or input.UserInputType == activeInput.UserInputType then
-            activeInput = nil
-        end
+        local isMouse = activeInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseButton1
+        if isMouse or input == activeInput then activeInput = nil end
     end))
 end
 
-makeDraggable(badge, badge, function() badgeDragged = false end, function() badgeDragged = true end)
-makeDraggable(scaler, scaler, function() end, function() end)
+makeDraggable(badge, badge, 48, 48, function() badgeDragged = false end, function() badgeDragged = true end)
+makeDraggable(header, scaler, PANEL_W, PANEL_H, function() end, function() panelDragged = true end)
 
 local function openPanel()
-    scaler.Position = UDim2.new(0, badge.AbsolutePosition.X, 0, badge.AbsolutePosition.Y)
+    pcall(refreshScale)
+    scaler.Position = clampPosition(badge.Position, PANEL_W * uiScale.Scale, PANEL_H * uiScale.Scale)
+    panelDragged = false
     badge.Visible = false
     scaler.Visible = true
-    pcall(refreshScale)
 end
 local function closePanel()
+    if panelDragged then badge.Position = scaler.Position end
     scaler.Visible = false
-    badge.Position = UDim2.new(0, scaler.AbsolutePosition.X, 0, scaler.AbsolutePosition.Y)
     badge.Visible = true
 end
-badge.MouseButton1Click:Connect(function()
+track(badge.MouseButton1Click:Connect(function()
     if not badgeDragged then openPanel() end
-end)
-
-local dot = Instance.new("Frame")
-dot.Size = UDim2.new(0, 6, 0, 6)
-dot.Position = UDim2.new(0, 8, 0, 9)
-dot.BackgroundColor3 = IDLE
-dot.Parent = panel
-corner(dot, 3)
-
-local title = Instance.new("TextLabel")
-title.BackgroundTransparency = 1
-title.Size = UDim2.new(1, -44, 0, 20)
-title.Position = UDim2.new(0, 18, 0, 2)
-title.Text = "AI BRIDGE"
-title.Font = Enum.Font.GothamBold
-title.TextSize = 11
-title.TextColor3 = TEXT
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Parent = panel
-
-local minBtn = Instance.new("TextButton")
-minBtn.Size = UDim2.new(0, 18, 0, 18)
-minBtn.Position = UDim2.new(1, -24, 0, 3)
-minBtn.BackgroundColor3 = FIELD
-minBtn.Text = "–"
-minBtn.Font = Enum.Font.GothamBold
-minBtn.TextSize = 13
-minBtn.TextColor3 = SUBTEXT
-minBtn.Parent = panel
-corner(minBtn, 6)
-pressFx(minBtn)
+end))
 minBtn.MouseButton1Click:Connect(closePanel)
-
-local hr = Instance.new("Frame")
-hr.Size = UDim2.new(1, -16, 0, 1)
-hr.Position = UDim2.new(0, 8, 0, 23)
-hr.BackgroundColor3 = ACCENT_A
-hr.BackgroundTransparency = 0.75
-hr.BorderSizePixel = 0
-hr.Parent = panel
-
-local codeBox = Instance.new("TextBox")
-codeBox.Size = UDim2.new(1, -16, 0, 32)
-codeBox.Position = UDim2.new(0, 8, 0, 29)
-codeBox.MultiLine = true
-codeBox.ClearTextOnFocus = false
-codeBox.PlaceholderText = "code to run (optional)"
-codeBox.PlaceholderColor3 = SUBTEXT
-codeBox.Text = ""
-codeBox.TextColor3 = TEXT
-codeBox.BackgroundColor3 = FIELD
-codeBox.Font = Enum.Font.Code
-codeBox.TextSize = 10
-codeBox.ClipsDescendants = true
-codeBox.TextWrapped = true
-codeBox.TextXAlignment = Enum.TextXAlignment.Left
-codeBox.TextYAlignment = Enum.TextYAlignment.Top
-codeBox.Parent = panel
-corner(codeBox, 7)
-
-local outBox = Instance.new("TextBox")
-outBox.Size = UDim2.new(1, -16, 0, 86)
-outBox.Position = UDim2.new(0, 8, 0, 65)
-outBox.MultiLine = true
-outBox.ClearTextOnFocus = false
-outBox.Text = "tap Capture — auto-fires in " .. tostring(AUTO_CAPTURE_DELAY) .. "s"
-outBox.TextColor3 = GOOD
-outBox.BackgroundColor3 = Color3.fromRGB(11, 11, 15)
-outBox.Font = Enum.Font.Code
-outBox.TextSize = 9
-outBox.ClipsDescendants = true
-outBox.TextWrapped = true
-outBox.TextXAlignment = Enum.TextXAlignment.Left
-outBox.TextYAlignment = Enum.TextYAlignment.Top
-outBox.Parent = panel
-corner(outBox, 7)
-
-local statusLbl = Instance.new("TextLabel")
-statusLbl.BackgroundTransparency = 1
-statusLbl.Size = UDim2.new(1, -16, 0, 12)
-statusLbl.Position = UDim2.new(0, 8, 0, 154)
-statusLbl.TextColor3 = SUBTEXT
-statusLbl.Font = Enum.Font.Gotham
-statusLbl.TextSize = 8
-statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-statusLbl.Text = remoteHookActive and "hook active — auto " .. AUTO_CAPTURE_DELAY .. "s" or "hook inactive"
-statusLbl.Parent = panel
-
-local captureBtn = Instance.new("TextButton")
-captureBtn.Size = UDim2.new(1, -16, 0, 26)
-captureBtn.Position = UDim2.new(0, 8, 0, 168)
-captureBtn.BackgroundColor3 = ACCENT_A
-captureBtn.Text = "Capture"
-captureBtn.Font = Enum.Font.GothamBold
-captureBtn.TextSize = 11
-captureBtn.TextColor3 = Color3.new(1, 1, 1)
-captureBtn.Parent = panel
-corner(captureBtn, 8)
-
-local grad = Instance.new("UIGradient")
-grad.Color = ColorSequence.new(ACCENT_A, ACCENT_B)
-grad.Rotation = 90
-grad.Parent = captureBtn
-pressFx(captureBtn)
 
 local pulseTweens = {}
 local function setDot(target, color, pulse)
@@ -1248,14 +1441,19 @@ local function setDot(target, color, pulse)
     end
 end
 
-local autoCaptureDone = false
+local gameReady = false
 
 local function doCapture()
-    if capturing then return end
+    if not alive or not gameReady or capturing then return end
     capturing = true
-    autoCaptureDone = true
 
-    statusLbl.Text = "scanning..."
+    statusLbl.Text = "Starting..."
+    outBox.Text = "Capturing... the 3D view stays off until this finishes."
+    outScroll.CanvasPosition = Vector2.new(0, 0)
+    captureBtn.Active = false
+    captureBtn.BackgroundColor3 = TRACK
+    progressFill.BackgroundColor3 = ACCENT_A
+    showProgress(0)
     captureBtn.Text = "Capturing..."
     setDot(dot, ACCENT_A, true)
     setDot(badgeDot, ACCENT_A, true)
@@ -1273,6 +1471,13 @@ local function doCapture()
             return
         end
 
+        local savedPath = nil
+        if writefile then
+            local name = "AIBridge_capture_" .. tostring(os.time()) .. ".json"
+            if pcall(writefile, name, json) then savedPath = name end
+        end
+        setProgress(0.88)
+
         local copied = false
         if setclipboard then copied = pcall(setclipboard, json) and true or false end
 
@@ -1286,7 +1491,8 @@ local function doCapture()
         statusLbl.Text = "uploading..."
 
         local okU, result, uploadErr = pcall(function()
-            return uploadSmart(json, function(s) statusLbl.Text = s end)
+            return uploadSmart(json, function(s) statusLbl.Text = s end,
+                function(fraction) setProgress(0.88 + 0.12 * fraction) end)
         end)
         if not okU then uploadErr = result result = nil end
 
@@ -1304,26 +1510,20 @@ local function doCapture()
                 "Parts: " .. tostring(result.parts or #urls) .. "\n" ..
                 "Total: " .. tostring(result.totalBytes or #json) .. " bytes\n" ..
                 "Samples: " .. tostring(#remoteSamples) .. "\n" ..
+                (savedPath and ("Saved: " .. savedPath .. "\n") or "") ..
                 (manifestCopied and "Manifest copied." or "Manifest not copied.") .. "\n\n" ..
                 table.concat(preview, "\n")
-            statusLbl.Text = "upload complete"
+            statusLbl.Text = "Done"
+            setProgress(1)
         else
-            local fallbackPath = nil
-            if writefile then
-                local okW, path = pcall(function()
-                    local p = "AIBridge_capture_" .. tostring(os.time()) .. ".json"
-                    writefile(p, json)
-                    return p
-                end)
-                if okW and type(path) == "string" then fallbackPath = path end
-            end
             outBox.Text =
                 "Capture generated.\n\n" ..
                 "Size: " .. tostring(#json) .. " bytes\n" ..
                 (copied and "Full capture copied." or "Full capture not copied.") .. "\n\n" ..
                 "Upload failed: " .. tostring(uploadErr) ..
-                (fallbackPath and ("\n\nSaved to: " .. fallbackPath) or "")
-            statusLbl.Text = "upload failed"
+                (savedPath and ("\n\nSaved to file:\n" .. savedPath) or "\n\nNo file saved.")
+            statusLbl.Text = savedPath and "Upload failed, file saved" or "Upload failed"
+            progressFill.BackgroundColor3 = BAD
             if copied then clipboardHoldUntil = os.clock() + 120 end
         end
 
@@ -1332,31 +1532,120 @@ local function doCapture()
     end
 
     task.spawn(function()
+        setRendering(false)
+        lastYield = os.clock()
         local ok, err = pcall(runCapture)
+        setRendering(true)
         capturing = false
         if not ok and alive then
             statusLbl.Text = "capture failed"
             outBox.Text = "Capture failed.\n\n" .. safeString(err)
             setDot(dot, BAD, false)
             setDot(badgeDot, BAD, false)
+            handleError(err)
         end
-        if alive then captureBtn.Text = "Capture" end
+        if alive then
+            captureBtn.Text = "Capture"
+            captureBtn.Active = true
+            captureBtn.BackgroundColor3 = ACCENT_A
+            captureBtn.BackgroundTransparency = 0
+        end
     end)
 end
 
 captureBtn.MouseButton1Click:Connect(doCapture)
 
-task.delay(AUTO_CAPTURE_DELAY, function()
-    if alive and not autoCaptureDone then
-        statusLbl.Text = "auto-capture firing..."
-        pcall(doCapture)
+local netChange = 0
+
+local addedConnection = track(game.DescendantAdded:Connect(function() netChange = netChange + 1 end))
+local removingConnection = track(game.DescendantRemoving:Connect(function() netChange = netChange - 1 end))
+
+local function missingRequirement()
+    if not game:IsLoaded() then return "waiting for server data" end
+    local lp = getLP()
+    if not lp or not lp:FindFirstChild("PlayerGui") then return "waiting for player UI" end
+    local char = lp.Character
+    if not char or not char:IsDescendantOf(workspace) then return "waiting for your character" end
+    if not char:FindFirstChild("HumanoidRootPart") or not char:FindFirstChildOfClass("Humanoid") then
+        return "waiting for your character"
+    end
+    return nil
+end
+
+local function assetQueue()
+    local ok, size = pcall(function() return game:GetService("ContentProvider").RequestQueueSize end)
+    return ok and tonumber(size) or 0
+end
+
+local function loadingScreenVisible()
+    local lp = getLP()
+    local pg = lp and lp:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    for _, screen in ipairs(pg:GetChildren()) do
+        if screen:IsA("ScreenGui") and screen.Enabled and string.find(string.lower(screen.Name), "loading", 1, true) then
+            for _, child in ipairs(screen:GetChildren()) do
+                if child:IsA("GuiObject") and child.Visible then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function enableCapture()
+    gameReady = true
+    addedConnection:Disconnect()
+    removingConnection:Disconnect()
+    captureBtn.BackgroundColor3 = ACCENT_A
+    captureBtn.Active = true
+    captureBtn.TextTransparency = 0
+    captureBtn.Text = "Capture"
+    showProgress(0)
+    outBox.Text = "Game loaded. Tap Capture."
+    statusLbl.Text = remoteHookActive and "ready — hook active" or "ready — hook inactive"
+    setDot(dot, GOOD, false)
+    setDot(badgeDot, GOOD, false)
+    print("[AI Bridge] game loaded — capture unlocked")
+end
+
+task.spawn(function()
+    local stable, settling = 0, 0
+    local window = {}
+    netChange = 0
+    while alive do
+        task.wait(LOAD_POLL)
+        if not alive then return end
+        table.insert(window, netChange)
+        netChange = 0
+        if #window > 4 then table.remove(window, 1) end
+        local ok, missing = pcall(missingRequirement)
+        if not ok then missing = "checking game" end
+        if missing then
+            stable, settling = 0, 0
+            statusLbl.Text = missing .. "..."
+        else
+            settling = settling + 1
+            local change = 0
+            for _, value in ipairs(window) do change = change + value end
+            local okScreen, screen = pcall(loadingScreenVisible)
+            local busy = math.abs(change) > LOAD_MAX_NET_CHANGE
+                or assetQueue() > LOAD_MAX_ASSET_QUEUE
+                or (okScreen and screen)
+            stable = busy and 0 or stable + 1
+            statusLbl.Text = "Loading game..."
+            showProgress(stable / LOAD_STABLE_SAMPLES)
+            if stable >= LOAD_STABLE_SAMPLES or settling >= LOAD_SETTLE_LIMIT then
+                enableCapture()
+                return
+            end
+        end
     end
 end)
 
-print("[AI Bridge] ready — badge at (56, 120), auto in " .. AUTO_CAPTURE_DELAY .. "s")
+print("[AI Bridge] ready — badge at (56, 70), capture unlocks when the game is loaded")
 
 local function destroy()
     alive = false
+    setRendering(true)
     for _, connection in ipairs(connections) do
         pcall(function() connection:Disconnect() end)
     end
