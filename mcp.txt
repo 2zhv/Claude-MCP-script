@@ -7,6 +7,23 @@ local LogService = game:GetService("LogService")
 local ScriptContext = game:GetService("ScriptContext")
 local CollectionService = game:GetService("CollectionService")
 
+local UserInputService = game:GetService("UserInputService")
+
+if getgenv then
+    local previous = getgenv().AIBridge
+    if type(previous) == "table" and type(previous.destroy) == "function" then
+        pcall(previous.destroy)
+    end
+end
+
+local alive = true
+local connections = {}
+
+local function track(connection)
+    table.insert(connections, connection)
+    return connection
+end
+
 local scriptStartTime = os.time()
 local req = request or (syn and syn.request) or http_request or (fluxus and fluxus.request)
 local loadCode = loadstring
@@ -48,12 +65,6 @@ end
 
 local function getLP() return Players.LocalPlayer end
 
-local function safeIsA(inst, class)
-    if not inst then return false end
-    local ok, res = pcall(function() return inst:IsA(class) end)
-    return ok and res == true
-end
-
 local function safeChildren(inst)
     if not inst then return {} end
     local ok, res = pcall(function() return inst:GetChildren() end)
@@ -81,14 +92,6 @@ local function safeGet(inst, prop)
     return nil
 end
 
-local function safeNumber(n)
-    if type(n) ~= "number" then return safeString(n) end
-    if n ~= n then return "NaN" end
-    if n == math.huge then return "Inf" end
-    if n == -math.huge then return "-Inf" end
-    return n
-end
-
 local function safeString(s)
     local ok, str = pcall(tostring, s)
     if not ok or type(str) ~= "string" then return "[unstringifiable]" end
@@ -103,9 +106,21 @@ local function safeString(s)
     return table.concat(bytes) .. "[invalid-utf8-stripped]"
 end
 
+local function safeNumber(n)
+    if type(n) ~= "number" then return safeString(n) end
+    if n ~= n then return "NaN" end
+    if n == math.huge then return "Inf" end
+    if n == -math.huge then return "-Inf" end
+    return n
+end
+
 local totalSourceBytes = 0
 
-local function serializeArg(arg, depth)
+local function serializeArg(arg, depth, seen, budget)
+    seen = seen or {}
+    budget = budget or { left = 2000 }
+    budget.left = budget.left - 1
+    if budget.left < 0 then return "<budget>" end
     if depth > MAX_ARG_DEPTH then return "<max-depth>" end
     if arg == nil then return "<nil>" end
     local t = typeof(arg)
@@ -117,21 +132,24 @@ local function serializeArg(arg, depth)
     if t == "userdata" then return "<userdata:" .. tostring(arg) .. ">" end
     if t == "Vector3" then return { __type = "Vector3", x = arg.X, y = arg.Y, z = arg.Z } end
     if t == "Vector2" then return { __type = "Vector2", x = arg.X, y = arg.Y } end
-    if t == "CFrame" then return { __type = "CFrame", x = arg.X, y = arg.Y, z = arg.Z, look = serializeArg(arg.LookVector, depth+1) } end
+    if t == "CFrame" then return { __type = "CFrame", x = arg.X, y = arg.Y, z = arg.Z, look = serializeArg(arg.LookVector, depth + 1, seen, budget) } end
     if t == "Color3" then return { __type = "Color3", r = arg.R, g = arg.G, b = arg.B } end
     if t == "BrickColor" then return { __type = "BrickColor", name = arg.Name, num = arg.Number } end
     if t == "UDim2" then return { __type = "UDim2", xs = arg.X.Scale, xo = arg.X.Offset, ys = arg.Y.Scale, yo = arg.Y.Offset } end
     if t == "UDim" then return { __type = "UDim", s = arg.Scale, o = arg.Offset } end
     if t == "EnumItem" then return { __type = "EnumItem", enum = tostring(arg.EnumType), name = arg.Name } end
     if t == "table" then
+        if seen[arg] then return "<cycle>" end
+        seen[arg] = true
         local out = {}
         local count = 0
         for k, v in pairs(arg) do
             count = count + 1
             if count > 50 then out["__truncated"] = true break end
             local key = typeof(k) == "string" and safeString(k) or tostring(k)
-            out[key] = serializeArg(v, depth + 1)
+            out[key] = serializeArg(v, depth + 1, seen, budget)
         end
+        seen[arg] = nil
         return { __type = "table", data = out }
     end
     return { __type = tostring(t), repr = safeString(tostring(arg)) }
@@ -142,7 +160,7 @@ local remoteSeen = {}
 
 local function recordRemoteCall(remote, method, ...)
     if #remoteSamples >= MAX_REMOTE_SAMPLES then return end
-    local path = safeFullName(remote)
+    local path = safeString(safeFullName(remote))
     local count = remoteSeen[path] or 0
     if count >= MAX_SAMPLES_PER_REMOTE then return end
     remoteSeen[path] = count + 1
@@ -163,112 +181,110 @@ local function recordRemoteCall(remote, method, ...)
     })
 end
 
+local function handleNamecall(self, ...)
+    if not alive or typeof(self) ~= "Instance" then return end
+    local method = getnamecallmethod()
+    if method ~= "FireServer" and method ~= "InvokeServer" then return end
+    local class = self.ClassName
+    if class ~= "RemoteEvent" and class ~= "RemoteFunction" and class ~= "UnreliableRemoteEvent" then return end
+    task.defer(recordRemoteCall, self, method, ...)
+end
+
 local function installRemoteHook()
-    if not (game and typeof and getnamecallmethod) then return false end
-    if hookmetamethod then
-        local ok = pcall(function()
-            local orig
-            orig = hookmetamethod(game, "__namecall", function(self, ...)
-                local okM, method = pcall(getnamecallmethod)
-                if okM and (method == "FireServer" or method == "InvokeServer") then
-                    pcall(function()
-                        if typeof(self) == "Instance" then
-                            if self:IsA("RemoteEvent") or self:IsA("RemoteFunction") then
-                                recordRemoteCall(self, method, ...)
-                            end
-                        end
-                    end)
-                end
-                return orig(self, ...)
-            end)
-        end)
-        if ok then return true end
+    if not getnamecallmethod then return false end
+    local shared = getgenv and getgenv() or {}
+    shared.AIBridgeSink = handleNamecall
+    if shared.AIBridgeHooked then return true end
+
+    local function makeHook(getOriginal)
+        local function hook(self, ...)
+            local sink = shared.AIBridgeSink
+            if sink then pcall(sink, self, ...) end
+            return getOriginal()(self, ...)
+        end
+        return hook
     end
-    if getrawmetatable then
-        local ok = pcall(function()
+
+    local installed = false
+    if hookmetamethod then
+        installed = pcall(function()
+            local original
+            original = hookmetamethod(game, "__namecall", makeHook(function() return original end))
+        end)
+    end
+    if not installed and getrawmetatable then
+        installed = pcall(function()
             local mt = getrawmetatable(game)
-            if not mt then return end
-            local orig = mt.__namecall
-            if setreadonly then pcall(setreadonly, mt, false) end
-            mt.__namecall = function(self, ...)
-                local okM, method = pcall(getnamecallmethod)
-                if okM and (method == "FireServer" or method == "InvokeServer") then
-                    pcall(function()
-                        if typeof(self) == "Instance" then
-                            if self:IsA("RemoteEvent") or self:IsA("RemoteFunction") then
-                                recordRemoteCall(self, method, ...)
-                            end
-                        end
-                    end)
-                end
-                return orig(self, ...)
-            end
+            local original = mt.__namecall
+            assert(type(original) == "function")
+            if setreadonly then setreadonly(mt, false) end
+            mt.__namecall = makeHook(function() return original end)
             if setreadonly then pcall(setreadonly, mt, true) end
         end)
-        if ok then return true end
     end
-    return false
+    if installed then shared.AIBridgeHooked = true end
+    return installed
 end
 
 local remoteHookActive = installRemoteHook()
 print("[AI Bridge] hook: " .. tostring(remoteHookActive))
 
 local function grabUpvalues(fn)
-    if not fn or not getupvalues then return nil end
-    local ok, ups = pcall(getupvalues, fn)
+    local reader = getupvalues or (debug and debug.getupvalues)
+    if not fn or not reader then return nil end
+    local ok, ups = pcall(reader, fn)
     if not ok or type(ups) ~= "table" then return nil end
     local out = {}
-    for i, v in ipairs(ups) do
-        if i > MAX_UPVALUES then break end
+    local count = 0
+    for i, v in pairs(ups) do
+        count = count + 1
+        if count > MAX_UPVALUES then break end
         local ok2, s = pcall(serializeArg, v, 0)
-        out[i] = ok2 and s or "<fail>"
+        out[tostring(i)] = ok2 and s or "<fail>"
     end
     return next(out) and out or nil
 end
 
+local function describeFunction(fn)
+    return {
+        fn = safeString(tostring(fn or "?")):sub(1, 64),
+        upvalues = grabUpvalues(fn)
+    }
+end
+
 local function grabConnDetails(remote)
+    local class = safeGet(remote, "ClassName")
+    if class == "RemoteFunction" then
+        if not getcallbackvalue then return nil end
+        local ok, callback = pcall(getcallbackvalue, remote, "OnClientInvoke")
+        if not ok or type(callback) ~= "function" then return nil end
+        return { describeFunction(callback) }
+    end
+    if class ~= "RemoteEvent" and class ~= "UnreliableRemoteEvent" then return nil end
     if not getconnections then return nil end
-    local ok, conns = pcall(function()
-        if remote:IsA("RemoteEvent") then return getconnections(remote.OnClientEvent)
-        elseif remote:IsA("RemoteFunction") then return getconnections(remote.OnClientInvoke) end
-    end)
-    if not ok or type(conns) ~= "table" or #conns == 0 then return nil end
+    local ok, conns = pcall(function() return getconnections(remote.OnClientEvent) end)
+    if not ok or type(conns) ~= "table" then return nil end
     local out = {}
     for i, conn in ipairs(conns) do
         if i > MAX_CONN_PER_REMOTE then break end
-        table.insert(out, {
-            fn = safeString(tostring(conn.Function or "?"):sub(1, 64)),
-            upvalues = grabUpvalues(conn.Function)
-        })
+        local okF, fn = pcall(function() return conn.Function end)
+        table.insert(out, describeFunction(okF and fn or nil))
     end
     return next(out) and out or nil
 end
 
 local function uploadWithRetry(url, method, headers, body, expected)
     for attempt = 1, 2 do
-        local ok, res = pcall(function()
-            return req({ Url = url, Method = method, Headers = headers, Body = body, Timeout = 15 })
-        end)
-        if not ok or not res then
-            ok, res = pcall(function()
-                return req({ Url = url, Method = method, Headers = headers, Body = body })
-            end)
-        else
-            local code = res.StatusCode or res.statusCode or res.Status
-            if not code or not expected[code] then
-                ok, res = pcall(function()
-                    return req({ Url = url, Method = method, Headers = headers, Body = body })
-                end)
-            end
-        end
-        if ok and res then
-            local code = res.StatusCode or res.statusCode or res.Status
-            local out = (res.Body or res.body or ""):gsub("%s+", "")
-            if code and expected[code] and #out > 0 and out:sub(1, 4) == "http" then
+        local ok, res = pcall(req, { Url = url, Method = method, Headers = headers, Body = body, Timeout = 15 })
+        if ok and type(res) == "table" then
+            local code = tonumber(res.StatusCode or res.statusCode or res.Status)
+            local out = tostring(res.Body or res.body or ""):gsub("%s+", "")
+            if code and expected[code] and out:sub(1, 4) == "http" then
                 return out
             end
+            if code == 206 or code == 413 then return nil end
         end
-        task.wait(0.8)
+        task.wait(0.8 * attempt)
     end
     return nil
 end
@@ -338,11 +354,18 @@ local function uploadSmart(text, onStatus)
         local pos = 1
         local maxChunks = 250
         while pos <= total and #urls < maxChunks do
-            local chunk = text:sub(pos, pos + chunkSize - 1)
-            local url = uploadWithRetry("https://paste.rs", "POST", nil, chunk, { [201] = true })
+            local last = math.min(pos + chunkSize - 1, total)
+            while last < total and last > pos do
+                local nextByte = text:byte(last + 1)
+                if nextByte < 128 or nextByte >= 192 then break end
+                last = last - 1
+            end
+            local url = uploadWithRetry("https://paste.rs", "POST", nil, text:sub(pos, last), { [201] = true })
             if url then
                 urls[#urls + 1] = url
-                pos = pos + chunkSize
+                pos = last + 1
+            elseif chunkSize > 47500 then
+                chunkSize = math.floor(chunkSize / 2)
             else
                 errors[#errors + 1] = "chunk-fail"
                 break
@@ -373,14 +396,15 @@ local function jsonSafe(value, depth)
         local out = {}
         local isArray = true
         local maxIndex = 0
+        local keyCount = 0
         for k in pairs(value) do
+            keyCount = keyCount + 1
             if typeof(k) ~= "number" or k < 1 or k % 1 ~= 0 then isArray = false break end
             if k > maxIndex then maxIndex = k end
         end
-        if isArray and maxIndex > 0 then
+        if isArray and maxIndex > 0 and maxIndex == keyCount then
             for i = 1, maxIndex do
-                local v = value[i]
-                out[i] = v ~= nil and jsonSafe(v, depth + 1) or "__nil__"
+                out[i] = jsonSafe(value[i], depth + 1)
             end
         else
             for k, v in pairs(value) do
@@ -392,7 +416,9 @@ local function jsonSafe(value, depth)
     return safeString(tostring(value))
 end
 
-local function sanitizeValue(v)
+local function sanitizeValue(v, depth)
+    depth = depth or 0
+    if depth > MAX_ARG_DEPTH then return "<max-depth>" end
     local t = typeof(v)
     if t == "string" then return safeString(v) end
     if t == "number" then return safeNumber(v) end
@@ -416,7 +442,7 @@ local function sanitizeValue(v)
         for _ in pairs(v) do count = count + 1 if count > 5 then return "<table>" end end
         local out = {}
         for k, val in pairs(v) do
-            out[safeString(k)] = sanitizeValue(val)
+            out[safeString(k)] = sanitizeValue(val, depth + 1)
         end
         return out
     end
@@ -459,47 +485,35 @@ local HARDCODED_PROPS = {
     "PlaceholderText", "ClearTextOnFocus", "MultiLine",
     "MouseIcon", "MouseIconEnabled",
     "RequiresHandle", "CanBeDropped", "Tooltip",
-    "MaxPlayers",
-    "Attributes"
+    "MaxPlayers"
 }
 
-local function extraProps(inst, class)
+local function extraProps(inst)
     local p = {}
+    local function add(prop)
+        if type(prop) ~= "string" or prop == "Parent" then return end
+        local v = safeGet(inst, prop)
+        if v ~= nil then
+            local okV, sanitized = pcall(sanitizeValue, v)
+            if okV then p[prop] = sanitized end
+        end
+    end
     if getproperties then
         local okP, props = pcall(getproperties, inst)
         if okP and type(props) == "table" then
-            for _, prop in ipairs(props) do
-                if type(prop) == "string" and prop ~= "Parent" then
-                    local v = safeGet(inst, prop)
-                    if v ~= nil then
-                        local okV, sanitized = pcall(sanitizeValue, v)
-                        if okV then p[prop] = sanitized end
-                    end
-                end
-            end
-        else
-            for _, prop in ipairs(HARDCODED_PROPS) do
-                local v = safeGet(inst, prop)
-                if v ~= nil then
-                    local okV, sanitized = pcall(sanitizeValue, v)
-                    if okV then p[prop] = sanitized end
-                end
+            for key, value in pairs(props) do
+                add(type(key) == "string" and key or value)
             end
         end
-    else
-        for _, prop in ipairs(HARDCODED_PROPS) do
-            local v = safeGet(inst, prop)
-            if v ~= nil then
-                local okV, sanitized = pcall(sanitizeValue, v)
-                if okV then p[prop] = sanitized end
-            end
-        end
+    end
+    if not next(p) then
+        for _, prop in ipairs(HARDCODED_PROPS) do add(prop) end
     end
     return next(p) and p or nil
 end
 
 local SCRIPT_CLASSES = { Script = true, LocalScript = true, ModuleScript = true }
-local REMOTE_CLASSES = { RemoteEvent = true, RemoteFunction = true, BindableEvent = true, BindableFunction = true }
+local REMOTE_CLASSES = { RemoteEvent = true, UnreliableRemoteEvent = true, RemoteFunction = true, BindableEvent = true, BindableFunction = true }
 
 local function grabSource(inst)
     if totalSourceBytes >= MAX_TOTAL_SOURCE then return nil, "budget-exhausted" end
@@ -524,14 +538,17 @@ end
 
 local function processInstance(inst, collectors)
     collectors.scanned = collectors.scanned + 1
+    if collectors.scanned % 250 == 0 then task.wait() end
     local class = safeGet(inst, "ClassName") or "Instance"
     local entry = {
         n = safeString(safeGet(inst, "Name") or "?"),
         c = class,
         p = safeString(safeFullName(inst))
     }
-    local ep = extraProps(inst, class)
+    local ep = extraProps(inst)
     if ep then entry.props = ep end
+    local attributes = safeAttributes(inst)
+    if attributes then entry.attributes = attributes end
     local tags = safeTags(inst)
     if tags then entry.tags = tags end
     if SCRIPT_CLASSES[class] then
@@ -679,33 +696,22 @@ local function gameInfo()
 end
 
 local function runCode(code)
-    if not loadCode then return { log = {}, result = nil, error = "loadstring unavailable" } end
+    if not loadCode then return { log = {}, error = "loadstring unavailable" } end
     local log = {}
-    local origPrint, origWarn = print, warn
-    print = function(...)
-        local a = {}
-        for i, v in ipairs({...}) do a[i] = safeString(v) end
-        table.insert(log, table.concat(a, " "))
-    end
-    warn = function(...)
-        local a = {}
-        for i, v in ipairs({...}) do a[i] = safeString(v) end
-        table.insert(log, "[warn] " .. table.concat(a, " "))
+    local function capture(prefix)
+        return function(...)
+            local parts = {}
+            for i = 1, select("#", ...) do parts[i] = safeString((select(i, ...))) end
+            table.insert(log, prefix .. table.concat(parts, " "))
+        end
     end
     local fn, compileErr = loadCode(code)
-    local result, runErr
-    if fn then
-        local ok, ret = pcall(fn)
-        if ok then result = ret else runErr = safeString(tostring(ret)) end
-    else
-        runErr = safeString(tostring(compileErr))
-    end
-    print, warn = origPrint, origWarn
-    return {
-        log = log,
-        result = result ~= nil and safeString(tostring(result)) or nil,
-        error = runErr
-    }
+    if not fn then return { log = log, error = safeString(compileErr) } end
+    local base = getfenv(fn)
+    setfenv(fn, setmetatable({ print = capture(""), warn = capture("[warn] ") }, { __index = base, __newindex = base }))
+    local ok, ret = pcall(fn)
+    if not ok then return { log = log, error = safeString(ret) } end
+    return { log = log, result = ret ~= nil and safeString(ret) or nil }
 end
 
 local function buildPayload(customCode)
@@ -717,14 +723,19 @@ local function buildPayload(customCode)
         if not seenServices[child] then
             seenServices[child] = true
             local name = safeString(safeGet(child, "Name") or "?")
-            services[name] = walkService(child, name, collectors)
+            local key, suffix = name, 1
+            while services[key] do
+                suffix = suffix + 1
+                key = name .. "#" .. suffix
+            end
+            services[key] = walkService(child, key, collectors)
         end
     end
 
     local lp = getLP()
     if lp then
         local pg = safeCall(function() return lp:FindFirstChild("PlayerGui") end)
-        if pg then
+        if pg and not safeCall(function() return pg:IsDescendantOf(game) end, false) then
             services["__PlayerGui"] = walkService(pg, "__PlayerGui", collectors)
         end
     end
@@ -754,7 +765,7 @@ local function buildPayload(customCode)
         if okG and type(env) == "table" then
             genvDump = {}
             for k, v in pairs(env) do
-                if type(k) == "string" and k ~= "AIBridge" then
+                if type(k) == "string" and k:sub(1, 8) ~= "AIBridge" then
                     local okS, s = pcall(serializeArg, v, 0)
                     if okS then genvDump[k] = s end
                 end
@@ -928,8 +939,10 @@ end
 print("[AI Bridge] GUI parented to: " .. safeFullName(gui.Parent))
 
 local errorToast, errorBusy, lastError = nil, false, ""
+local capturing = false
+local clipboardHoldUntil = 0
 
-local function notifyError(message)
+local function notifyError(copied)
     if errorBusy then return end
     errorBusy = true
     if errorToast then pcall(function() errorToast:Destroy() end) end
@@ -969,7 +982,7 @@ local function notifyError(message)
     detail.TextColor3 = TEXT
     detail.TextXAlignment = Enum.TextXAlignment.Left
     detail.TextWrapped = true
-    detail.Text = "Console output captured and copied."
+    detail.Text = copied and "Console output captured and copied." or "Console output captured. Clipboard left untouched."
     detail.Parent = toast
     errorToast = toast
     TweenService:Create(toast, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
@@ -996,8 +1009,8 @@ local function copyConsole()
         end
     end
     local output = #lines > 0 and table.concat(lines, "\n") or "Console history unavailable."
-    if setclipboard then pcall(setclipboard, output) end
-    return output
+    if not setclipboard or capturing or os.clock() < clipboardHoldUntil then return false end
+    return (pcall(setclipboard, output))
 end
 
 local function handleError(message)
@@ -1005,18 +1018,18 @@ local function handleError(message)
     if message == lastError then return end
     lastError = message
     task.spawn(function()
-        pcall(copyConsole)
-        pcall(function() notifyError(message) end)
+        local ok, copied = pcall(copyConsole)
+        pcall(notifyError, ok and copied)
     end)
 end
 
 pcall(function()
-    LogService.MessageOut:Connect(function(message, messageType)
+    track(LogService.MessageOut:Connect(function(message, messageType)
         if messageType == Enum.MessageType.MessageError then handleError(message) end
-    end)
+    end))
 end)
 pcall(function()
-    ScriptContext.Error:Connect(function(message) handleError(message) end)
+    track(ScriptContext.Error:Connect(function(message) handleError(message) end))
 end)
 
 local PANEL_W, PANEL_H = 168, 202
@@ -1025,7 +1038,6 @@ scaler.BackgroundTransparency = 1
 scaler.Size = UDim2.new(0, PANEL_W, 0, PANEL_H)
 scaler.Position = UDim2.new(0, 56, 0, 120)
 scaler.Active = true
-scaler.Draggable = true
 scaler.Visible = false
 scaler.Parent = gui
 local uiScale = Instance.new("UIScale")
@@ -1057,7 +1069,6 @@ badge.Position = UDim2.new(0, 56, 0, 120)
 badge.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
 badge.Text = ""
 badge.Active = true
-badge.Draggable = true
 badge.Parent = gui
 corner(badge, 22)
 stroke(badge, ACCENT_A, 0.35)
@@ -1071,6 +1082,40 @@ badgeDot.BackgroundColor3 = ACCENT_A
 badgeDot.Parent = badge
 corner(badgeDot, 4)
 
+local badgeDragged = false
+
+local function makeDraggable(handle, target, onStart, onMove)
+    local activeInput, startPointer, startPosition
+    track(handle.InputBegan:Connect(function(input)
+        local kind = input.UserInputType
+        if kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch then return end
+        activeInput = input
+        startPointer = input.Position
+        startPosition = target.Position
+        onStart()
+    end))
+    track(UserInputService.InputChanged:Connect(function(input)
+        if not activeInput then return end
+        local isMouse = activeInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement
+        if not isMouse and input ~= activeInput then return end
+        local dx = input.Position.X - startPointer.X
+        local dy = input.Position.Y - startPointer.Y
+        if math.abs(dx) + math.abs(dy) > 6 then onMove() end
+        target.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + dx,
+            startPosition.Y.Scale, startPosition.Y.Offset + dy)
+    end))
+    track(UserInputService.InputEnded:Connect(function(input)
+        if not activeInput then return end
+        if input == activeInput or input.UserInputType == activeInput.UserInputType then
+            activeInput = nil
+        end
+    end))
+end
+
+makeDraggable(badge, badge, function() badgeDragged = false end, function() badgeDragged = true end)
+makeDraggable(scaler, scaler, function() end, function() end)
+
 local function openPanel()
     scaler.Position = UDim2.new(0, badge.AbsolutePosition.X, 0, badge.AbsolutePosition.Y)
     badge.Visible = false
@@ -1082,7 +1127,9 @@ local function closePanel()
     badge.Position = UDim2.new(0, scaler.AbsolutePosition.X, 0, scaler.AbsolutePosition.Y)
     badge.Visible = true
 end
-badge.MouseButton1Click:Connect(openPanel)
+badge.MouseButton1Click:Connect(function()
+    if not badgeDragged then openPanel() end
+end)
 
 local dot = Instance.new("Frame")
 dot.Size = UDim2.new(0, 6, 0, 6)
@@ -1187,20 +1234,20 @@ grad.Rotation = 90
 grad.Parent = captureBtn
 pressFx(captureBtn)
 
-local pulseTween
+local pulseTweens = {}
 local function setDot(target, color, pulse)
-    if pulseTween then pcall(function() pulseTween:Cancel() end) pulseTween = nil end
+    if pulseTweens[target] then pulseTweens[target]:Cancel() pulseTweens[target] = nil end
     target.BackgroundColor3 = color
     target.BackgroundTransparency = 0
     if pulse then
-        pulseTween = TweenService:Create(target,
+        local pulseTween = TweenService:Create(target,
             TweenInfo.new(0.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
             { BackgroundTransparency = 0.6 })
+        pulseTweens[target] = pulseTween
         pulseTween:Play()
     end
 end
 
-local capturing = false
 local autoCaptureDone = false
 
 local function doCapture()
@@ -1213,7 +1260,7 @@ local function doCapture()
     setDot(dot, ACCENT_A, true)
     setDot(badgeDot, ACCENT_A, true)
 
-    task.spawn(function()
+    local function runCapture()
         local code = codeBox.Text ~= "" and codeBox.Text or nil
         local ok, json = pcall(fullCapture, code)
         if not ok or type(json) ~= "string" then
@@ -1223,8 +1270,6 @@ local function doCapture()
             setDot(dot, BAD, false)
             setDot(badgeDot, BAD, false)
             handleError(err)
-            captureBtn.Text = "Capture"
-            capturing = false
             return
         end
 
@@ -1247,7 +1292,8 @@ local function doCapture()
 
         if result then
             local manifest = HttpService:JSONEncode(result)
-            if setclipboard then pcall(setclipboard, manifest) end
+            local manifestCopied = setclipboard ~= nil and pcall(setclipboard, manifest)
+            if manifestCopied then clipboardHoldUntil = os.clock() + 120 end
             local preview = {}
             local urls = result.urls or {}
             local shown = math.min(#urls, 4)
@@ -1258,7 +1304,7 @@ local function doCapture()
                 "Parts: " .. tostring(result.parts or #urls) .. "\n" ..
                 "Total: " .. tostring(result.totalBytes or #json) .. " bytes\n" ..
                 "Samples: " .. tostring(#remoteSamples) .. "\n" ..
-                "Manifest copied.\n\n" ..
+                (manifestCopied and "Manifest copied." or "Manifest not copied.") .. "\n\n" ..
                 table.concat(preview, "\n")
             statusLbl.Text = "upload complete"
         else
@@ -1274,23 +1320,34 @@ local function doCapture()
             outBox.Text =
                 "Capture generated.\n\n" ..
                 "Size: " .. tostring(#json) .. " bytes\n" ..
-                "Full capture copied if clipboard available.\n\n" ..
+                (copied and "Full capture copied." or "Full capture not copied.") .. "\n\n" ..
                 "Upload failed: " .. tostring(uploadErr) ..
                 (fallbackPath and ("\n\nSaved to: " .. fallbackPath) or "")
             statusLbl.Text = "upload failed"
+            if copied then clipboardHoldUntil = os.clock() + 120 end
         end
 
-        setDot(dot, GOOD, false)
-        setDot(badgeDot, GOOD, false)
-        captureBtn.Text = "Capture"
+        setDot(dot, result and GOOD or BAD, false)
+        setDot(badgeDot, result and GOOD or BAD, false)
+    end
+
+    task.spawn(function()
+        local ok, err = pcall(runCapture)
         capturing = false
+        if not ok and alive then
+            statusLbl.Text = "capture failed"
+            outBox.Text = "Capture failed.\n\n" .. safeString(err)
+            setDot(dot, BAD, false)
+            setDot(badgeDot, BAD, false)
+        end
+        if alive then captureBtn.Text = "Capture" end
     end)
 end
 
 captureBtn.MouseButton1Click:Connect(doCapture)
 
 task.delay(AUTO_CAPTURE_DELAY, function()
-    if not autoCaptureDone then
+    if alive and not autoCaptureDone then
         statusLbl.Text = "auto-capture firing..."
         pcall(doCapture)
     end
@@ -1298,13 +1355,22 @@ end)
 
 print("[AI Bridge] ready — badge at (56, 120), auto in " .. AUTO_CAPTURE_DELAY .. "s")
 
+local function destroy()
+    alive = false
+    for _, connection in ipairs(connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    table.clear(connections)
+    pcall(function() gui:Destroy() end)
+end
+
 if getgenv then
     pcall(function()
         getgenv().AIBridge = {
             capture = doCapture,
             hook = remoteHookActive,
             samples = remoteSamples,
-            destroy = function() pcall(function() gui:Destroy() end) end
+            destroy = destroy
         }
     end)
 end
